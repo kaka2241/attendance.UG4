@@ -2181,11 +2181,24 @@ function qrSvg(text){
   }
   return `<svg viewBox="0 0 ${n + 2*m} ${n + 2*m}" shape-rendering="crispEdges" role="img" aria-label="QR code"><path d="${d}" fill="#0b1222"/></svg>`;
 }
-function getPos(ms){
+/* GPS gets more exact over a few seconds: keep the best reading.
+   Stops at ±20 m, or at half time if ±60 m or better, or at the time limit. */
+function getPos(ms, goal = 20){
   return new Promise((res, rej) => {
     if (!navigator.geolocation) return rej({code: 2});
-    navigator.geolocation.getCurrentPosition(p => res({lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy}), rej,
-      {enableHighAccuracy: true, timeout: ms, maximumAge: 0});
+    let best = null, done = false, id = null;
+    const finish = err => {
+      if (done) return; done = true; clearTimeout(t1); clearTimeout(t2);
+      if (id !== null) navigator.geolocation.clearWatch(id);
+      best ? res(best) : rej(err || {code: 3});
+    };
+    const t1 = setTimeout(() => finish(), ms);
+    const t2 = setTimeout(() => { if (best && best.acc <= goal * 3) finish(); }, ms / 2);
+    id = navigator.geolocation.watchPosition(p => {
+      const c = p.coords, cur = {lat: c.latitude, lng: c.longitude, acc: c.accuracy};
+      if (!best || cur.acc < best.acc) best = cur;
+      if (best.acc <= goal) finish();
+    }, e => { if (e && e.code === 1) finish(e); }, {enableHighAccuracy: true, timeout: ms, maximumAge: 0});
   });
 }
 
@@ -2241,7 +2254,7 @@ function qrShow(st){
         <li>Show the QR code on the projector or on this screen. It <b>changes every 10 seconds</b>, so a photo sent to a friend stops working.</li>
         <li>Students scan it with their phone camera. <b>Each phone can check in only one student</b> — its owner.</li>
         <li>${fresh ? 'Everyone starts as <b>Absent</b> and turns <b>Present</b> when they scan.' : 'Students who already scanned stay <b>Present</b>.'} You can still tap any student to change them.</li>
-        <li>This device’s location is used to check that students are <b>in the hall</b>. Allow location if asked.</li>
+        <li>Students must be <b>within 10 m</b> of this device (plus the GPS error). Allow location if asked. A <b>phone</b> knows its place best: if this laptop can’t, start on your phone, then open it here to show the code.</li>
       </ol>
       <div class="qr-opt"><label for="qrMin">Close after</label><select id="qrMin" class="pick"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option><option>45</option></select><span>minutes</span></div>
       <p class="qr-msg" id="qrMsg"></p>
@@ -2321,7 +2334,7 @@ function qrPaint(){
   if (!QR || qrState !== 'live') return;
   const list = QR.list || [], reqs = QR.reqs || [];
   $('qrN').textContent = list.length;
-  $('qrLoc').textContent = QR.loc ? 'Location check: on' : 'Location check: comparing students';
+  $('qrLoc').textContent = QR.loc ? 'Location check: on' + (QR.acc != null ? ' · ±' + QR.acc + ' m' : '') : 'Location check: comparing students';
   const fl = list.filter(c => c.flags && c.flags.length).length;
   $('qrFlag').hidden = !fl; $('qrFlag').textContent = `⚠ ${fl} to check`;
   $('qrRecent').innerHTML = list.slice(-5).reverse().map(c => `<div><i>${hm(c.at)}</i><span class="ar">${esc(qrName(c.id))}</span>${c.flags && c.flags.length ? '<span class="qrb warn">⚠</span>' : ''}</div>`).join('');
@@ -2333,7 +2346,7 @@ function qrPaint(){
 async function qrStart(){
   const go = document.querySelector('[data-q="go"]'), msg = $('qrMsg');
   go.disabled = true; msg.className = 'qr-msg'; msg.textContent = 'Getting this device’s location…';
-  const pos = await getPos(9000).catch(() => null);
+  const pos = await getPos(10000).catch(() => null);
   msg.textContent = 'Starting…';
   const rkey = KEY, subj = $('subject').value.trim();
   const title = pathText() + ' · ' + shortDate(curDate) + (subj ? ' · ' + subj : '');
@@ -2341,10 +2354,10 @@ async function qrStart(){
     const t0 = Date.now();
     const j = await qapi('start', {token: LS.get('ua-token', ''), g: sel.g, rkey, title, minutes: +$('qrMin').value,
       lat: pos ? pos.lat : null, lng: pos ? pos.lng : null, acc: pos ? pos.acc : null});
-    QR = {id: j.id, secret: j.secret, repKey: j.repKey, rkey, g: sel.g, title, ends: j.ends, total: j.total, slot: j.slot || 10, loc: j.loc,
+    QR = {id: j.id, secret: j.secret, repKey: j.repKey, rkey, g: sel.g, title, ends: j.ends, total: j.total, slot: j.slot || 10, loc: j.loc, acc: j.acc,
       off: j.serverNow - (t0 + Date.now()) / 2, list: [], reqs: [], req: 0};
     LS.set('ua-qr', QR);
-    if (!Object.keys(qrInfo).length && qrHere()){ absent = new Set(STUDENTS.map(r => r[0])); renderList(); renderSummary(); renderAssess(); save(); }
+    if (!j.resumed && !Object.keys(qrInfo).length && qrHere()){ absent = new Set(STUDENTS.map(r => r[0])); renderList(); renderSummary(); renderAssess(); save(); }
     updateQrBtn(); qrShow('live'); qrPoll();
   } catch(e){
     go.disabled = false; msg.className = 'qr-msg err'; msg.textContent = e.message;
@@ -2506,7 +2519,7 @@ async function ciWho(){
 async function ciCheckin(relink){
   ciShow('busy', {msg: 'Getting your location…<br>If your phone asks, tap <b>Allow</b>.'});
   let p;
-  try { p = await getPos(20000); }
+  try { p = await getPos(12000); }
   catch(e){
     return ciShow('err', {head: 'Location needed', msg: e && e.code === 1 ? 'Location is blocked for this website. Allow it, then tap Try again.' : 'Your location could not be found. Turn on Location (GPS), then tap Try again.',
       help: LOC_HELP, retry: relink ? 'relink' : 'yes'});
