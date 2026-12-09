@@ -697,7 +697,6 @@ body.qr-running{padding-bottom:84px}
 .ci-id{font:600 13px var(--ui);color:var(--muted);letter-spacing:.06em;font-variant-numeric:tabular-nums}
 .ci-time{font:600 15px var(--ui);color:var(--ok)}
 .ci-note{font-size:13px!important;color:var(--muted)!important;border-top:1px solid var(--line-2);padding-top:12px}
-.ci-help{text-align:left;font-size:13px!important;background:var(--paper-2);border:1px solid var(--line-2);border-radius:10px;padding:10px 12px}
 .ci-body .btn{width:100%;padding:13px 18px}
 .ci-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .ci .inp input{font-size:18px;letter-spacing:.06em;text-align:center;padding-left:14px}
@@ -2181,26 +2180,6 @@ function qrSvg(text){
   }
   return `<svg viewBox="0 0 ${n + 2*m} ${n + 2*m}" shape-rendering="crispEdges" role="img" aria-label="QR code"><path d="${d}" fill="#0b1222"/></svg>`;
 }
-/* GPS gets more exact over a few seconds: keep the best reading.
-   Stops at ±20 m, or at half time if ±60 m or better, or at the time limit. */
-function getPos(ms, goal = 20){
-  return new Promise((res, rej) => {
-    if (!navigator.geolocation) return rej({code: 2});
-    let best = null, done = false, id = null;
-    const finish = err => {
-      if (done) return; done = true; clearTimeout(t1); clearTimeout(t2);
-      if (id !== null) navigator.geolocation.clearWatch(id);
-      best ? res(best) : rej(err || {code: 3});
-    };
-    const t1 = setTimeout(() => finish(), ms);
-    const t2 = setTimeout(() => { if (best && best.acc <= goal * 3) finish(); }, ms / 2);
-    id = navigator.geolocation.watchPosition(p => {
-      const c = p.coords, cur = {lat: c.latitude, lng: c.longitude, acc: c.accuracy};
-      if (!best || cur.acc < best.acc) best = cur;
-      if (best.acc <= goal) finish();
-    }, e => { if (e && e.code === 1) finish(e); }, {enableHighAccuracy: true, timeout: ms, maximumAge: 0});
-  });
-}
 
 /* ---------- badges in the student list ---------- */
 function qrBadge(id){
@@ -2254,7 +2233,6 @@ function qrShow(st){
         <li>Show the QR code on the projector or on this screen. It <b>changes every 10 seconds</b>, so a photo sent to a friend stops working.</li>
         <li>Students scan it with their phone camera. <b>Each phone can check in only one student</b> — its owner.</li>
         <li>${fresh ? 'Everyone starts as <b>Absent</b> and turns <b>Present</b> when they scan.' : 'Students who already scanned stay <b>Present</b>.'} You can still tap any student to change them.</li>
-        <li>Students must be <b>within 10 m</b> of this device (plus the GPS error). Allow location if asked. A <b>phone</b> knows its place best: if this laptop can’t, start on your phone, then open it here to show the code.</li>
       </ol>
       <div class="qr-opt"><label for="qrMin">Close after</label><select id="qrMin" class="pick"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option><option>45</option></select><span>minutes</span></div>
       <p class="qr-msg" id="qrMsg"></p>
@@ -2267,7 +2245,7 @@ function qrShow(st){
       <div class="qr-right">
         <div class="qr-count"><b id="qrN">0</b><small> / ${QR.total}</small></div>
         <div class="qr-lbl">checked in</div>
-        <div class="qr-meta"><span id="qrLeft">—</span><span id="qrLoc"></span><span id="qrFlag" class="warn" hidden></span><span id="qrNet" class="qr-net"></span></div>
+        <div class="qr-meta"><span id="qrLeft">—</span><span id="qrFlag" class="warn" hidden></span><span id="qrNet" class="qr-net"></span></div>
         <div class="qr-req" id="qrReq"></div>
         <div class="qr-recent" id="qrRecent"></div>
         <div class="qr-act"><button class="btn glass" data-q="more">+5 min</button><button class="btn white" data-q="stop">Stop check-in</button></div>
@@ -2334,27 +2312,23 @@ function qrPaint(){
   if (!QR || qrState !== 'live') return;
   const list = QR.list || [], reqs = QR.reqs || [];
   $('qrN').textContent = list.length;
-  $('qrLoc').textContent = QR.loc ? 'Location check: on' + (QR.acc != null ? ' · ±' + QR.acc + ' m' : '') : 'Location check: comparing students';
   const fl = list.filter(c => c.flags && c.flags.length).length;
   $('qrFlag').hidden = !fl; $('qrFlag').textContent = `⚠ ${fl} to check`;
   $('qrRecent').innerHTML = list.slice(-5).reverse().map(c => `<div><i>${hm(c.at)}</i><span class="ar">${esc(qrName(c.id))}</span>${c.flags && c.flags.length ? '<span class="qrb warn">⚠</span>' : ''}</div>`).join('');
-  $('qrReq').innerHTML = reqs.map(r => `<div class="qr-rq"><span><b class="ar">${esc(qrName(r.id))}</b><small>ID ${esc(r.id)} · asks to check in with a new phone${r.dist != null ? ' · ' + r.dist + ' m away' : ''}</small></span>
+  $('qrReq').innerHTML = reqs.map(r => `<div class="qr-rq"><span><b class="ar">${esc(qrName(r.id))}</b><small>ID ${esc(r.id)} · asks to check in with a new phone</small></span>
       <button class="btn glass" data-q="no" data-rid="${esc(r.rid)}">No</button><button class="btn white" data-q="yes" data-rid="${esc(r.rid)}">Approve</button></div>`).join('');
 }
 
 /* ---------- start / poll / stop ---------- */
 async function qrStart(){
   const go = document.querySelector('[data-q="go"]'), msg = $('qrMsg');
-  go.disabled = true; msg.className = 'qr-msg'; msg.textContent = 'Getting this device’s location…';
-  const pos = await getPos(10000).catch(() => null);
-  msg.textContent = 'Starting…';
+  go.disabled = true; msg.className = 'qr-msg'; msg.textContent = 'Starting…';
   const rkey = KEY, subj = $('subject').value.trim();
   const title = pathText() + ' · ' + shortDate(curDate) + (subj ? ' · ' + subj : '');
   try {
     const t0 = Date.now();
-    const j = await qapi('start', {token: LS.get('ua-token', ''), g: sel.g, rkey, title, minutes: +$('qrMin').value,
-      lat: pos ? pos.lat : null, lng: pos ? pos.lng : null, acc: pos ? pos.acc : null});
-    QR = {id: j.id, secret: j.secret, repKey: j.repKey, rkey, g: sel.g, title, ends: j.ends, total: j.total, slot: j.slot || 10, loc: j.loc, acc: j.acc,
+    const j = await qapi('start', {token: LS.get('ua-token', ''), g: sel.g, rkey, title, minutes: +$('qrMin').value});
+    QR = {id: j.id, secret: j.secret, repKey: j.repKey, rkey, g: sel.g, title, ends: j.ends, total: j.total, slot: j.slot || 10,
       off: j.serverNow - (t0 + Date.now()) / 2, list: [], reqs: [], req: 0};
     LS.set('ua-qr', QR);
     if (!j.resumed && !Object.keys(qrInfo).length && qrHere()){ absent = new Set(STUDENTS.map(r => r[0])); renderList(); renderSummary(); renderAssess(); save(); }
@@ -2440,7 +2414,7 @@ $('qrBody').addEventListener('click', async e => {
 
 /* ===================================================================
    STUDENT CHECK-IN — this page opened from the QR code (?ci=…)
-   No sign-in: the code, the phone and the location are checked instead.
+   No sign-in: the short-lived code and the registered phone are checked instead.
    =================================================================== */
 const CI_T = (() => { try { return new URLSearchParams(location.search).get('ci'); } catch(e){ return null; } })();
 let CI = {};
@@ -2477,18 +2451,15 @@ function ciShow(st, o = {}){
     <div class="ci-time">Present · ${hm(o.at || Date.now())}</div>${ciPath()}
     <p class="ci-note">This phone is registered to you. Use it every time you check in.</p>`;
   else if (st === 'err') box.innerHTML = `${ciPath()}<div class="ci-icon bad">${CI_ICO.bad}</div><h3>${esc(o.head || 'Could not check you in')}</h3><p>${esc(o.msg || '')}</p>
-    ${o.help ? `<p class="ci-help">${o.help}</p>` : ''}${o.retry ? `<button class="btn primary" data-c="${o.retry}">Try again</button>` : ''}`;
+    ${o.retry ? `<button class="btn primary" data-c="${o.retry}">Try again</button>` : ''}`;
   const f = box.querySelector('input'); if (f) setTimeout(() => f.focus(), 50);
 }
-const LOC_HELP = '<b>iPhone:</b> Settings → Privacy &amp; Security → Location Services → turn on, then Safari Websites → “While Using”.<br><b>Android:</b> tap the icon at the left of the address bar → Permissions → Location → Allow.';
 function ciFail(e, retry){
   const code = e && e.code;
   if (code === 'notfound') return ciShow('id', {value: CI.student, err: e.message});
   if (code === 'locked') return ciShow('locked');
   if (code === 'expired' || code === 'invalid') return ciShow('err', {head: 'Scan again', msg: e.message});
   if (code === 'closed') return ciShow('err', {head: 'Check-in is closed', msg: e.message});
-  if (code === 'far') return ciShow('err', {head: 'You are not in the hall', msg: e.message, retry});
-  if (code === 'loc' || code === 'loc-weak') return ciShow('err', {head: 'Location needed', msg: e.message, help: LOC_HELP, retry});
   ciShow('err', {msg: (e && e.message) || 'Something went wrong.', retry: code === 'net' || code === 'server' ? retry : ''});
 }
 async function ciStart(){
@@ -2517,15 +2488,8 @@ async function ciWho(){
   catch(e){ ciFail(e); }
 }
 async function ciCheckin(relink){
-  ciShow('busy', {msg: 'Getting your location…<br>If your phone asks, tap <b>Allow</b>.'});
-  let p;
-  try { p = await getPos(12000); }
-  catch(e){
-    return ciShow('err', {head: 'Location needed', msg: e && e.code === 1 ? 'Location is blocked for this website. Allow it, then tap Try again.' : 'Your location could not be found. Turn on Location (GPS), then tap Try again.',
-      help: LOC_HELP, retry: relink ? 'relink' : 'yes'});
-  }
   ciShow('busy', {msg: relink ? 'Sending your request…' : 'Checking you in…'});
-  const body = {id: CI.sid, ticket: CI.ticket, device: CI.dev, student: CI.student, lat: p.lat, lng: p.lng, acc: p.acc};
+  const body = {id: CI.sid, ticket: CI.ticket, device: CI.dev, student: CI.student};
   try {
     if (relink){
       const j = await qapi('relink', body);
